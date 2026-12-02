@@ -150,8 +150,16 @@ enum
   RenderDoc_ForwardPortStride = 10,
 };
 
-#define RENDERDOC_VULKAN_LAYER_NAME "VK_LAYER_RENDERDOC_Capture"
-#define RENDERDOC_VULKAN_LAYER_VAR "ENABLE_VULKAN_RENDERDOC_CAPTURE"
+// the name and enable variable of the Vulkan layer. These must match the generated layer JSON
+// (see the vcxproj / CMakeLists.txt that processes driver/vulkan/renderdoc.json). Self-capture
+// builds get their own names so they don't clash with the main layer
+#if defined(RDOC_SELFCAPTURE_LIMITEDAPI)
+#define RENDERDOC_VULKAN_LAYER_NAME "VK_LAYER_RDOCSELF_Capture"
+#define RENDERDOC_VULKAN_LAYER_VAR "ENABLE_VULKAN_RDOCSELF_CAPTURE"
+#else
+#define RENDERDOC_VULKAN_LAYER_NAME "VK_LAYER_RENDERTEST_Capture"
+#define RENDERDOC_VULKAN_LAYER_VAR "ENABLE_VULKAN_RENDERTEST_CAPTURE"
+#endif
 
 #define RENDERDOC_ANDROID_LIBRARY "libVkLayer_GLES_RenderDoc.so"
 

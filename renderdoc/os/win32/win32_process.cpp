@@ -34,6 +34,8 @@
 #include "os/os_specific.h"
 #include "strings/string_utils.h"
 
+#include <stddef.h>
+#include <initializer_list>
 #include <string>
 
 static rdcarray<EnvironmentModification> &GetEnvModifications()
@@ -191,6 +193,37 @@ uint64_t Process::GetMemoryUsage()
   return ret;
 }
 
+// Everything the thread hijack stub needs in the target, see InjectDLLViaThreadContext. The stub
+// lives at the start of the block and is made the thread's start routine, with the block itself
+// as its argument. INTERNAL_BootstrapInject in the target reads the settings from it - that runs
+// the exact same DLL binary, so the layout matches by construction.
+struct ThreadHijackBlock
+{
+  uint8_t stub[128];
+  // the start routine and argument the thread was created with, restored before jumping back
+  uint64_t origStart;
+  uint64_t origArg;
+  uint64_t loadLibraryW;
+  uint64_t getProcAddress;
+  wchar_t dllPath[MAX_PATH + 1];
+  char procName[48];
+  // status is written by the stub, result and ident by INTERNAL_BootstrapInject
+  int32_t status = 0;    // 0 = in progress, 2 = the stub is finished with the block
+  int32_t result = 0;    // 1 = succeeded, -1 = failed
+  uint32_t ident = 0;    // target control ident
+  CaptureOptions opts;
+  char captureFile[1024];
+  char debugLogFile[1024];
+  struct
+  {
+    char name[256];
+    char value[256];
+    EnvSep sep;
+    EnvMod mod;
+  } env[16];
+  uint32_t envCount = 0;
+};
+
 // helpers for various shims and dlls etc, not part of the public API
 extern "C" __declspec(dllexport) void __cdecl INTERNAL_GetTargetControlIdent(uint32_t *ident)
 {
@@ -212,7 +245,7 @@ extern "C" __declspec(dllexport) void __cdecl INTERNAL_SetCaptureFile(const char
 
 extern "C" __declspec(dllexport) void __cdecl INTERNAL_SetDebugLogFile(const char *logfile)
 {
-  RENDERDOC_SetDebugLogFile(logfile ? logfile : rdcstr());
+  RENDERTEST_SetDebugLogFile(logfile ? logfile : rdcstr());
 }
 
 static EnvironmentModification tempEnvMod;
@@ -247,6 +280,36 @@ extern "C" __declspec(dllexport) void __cdecl INTERNAL_EnvMod(EnvMod *mod)
 extern "C" __declspec(dllexport) void __cdecl INTERNAL_ApplyEnvMods(void *ignored)
 {
   Process::ApplyEnvironmentModification();
+}
+
+// called in the target by the thread hijack stub, see InjectDLLViaThreadContext. Applies the
+// same settings that the remote thread path applies with the INTERNAL_* calls above, in one go
+extern "C" __declspec(dllexport) void __cdecl INTERNAL_BootstrapInject(ThreadHijackBlock *block)
+{
+  if(!block)
+    return;
+
+  block->result = -1;
+
+  if(block->captureFile[0])
+    INTERNAL_SetCaptureFile(block->captureFile);
+
+  INTERNAL_SetDebugLogFile(block->debugLogFile);
+  INTERNAL_SetCaptureOptions(&block->opts);
+
+  for(uint32_t i = 0; i < block->envCount && i < ARRAY_COUNT(block->env); i++)
+  {
+    const auto &e = block->env[i];
+    EnvironmentModification modif(e.mod, e.sep, e.name, e.value);
+    Process::RegisterEnvironmentModification(modif);
+  }
+
+  if(block->envCount > 0)
+    Process::ApplyEnvironmentModification();
+
+  INTERNAL_GetTargetControlIdent(&block->ident);
+
+  block->result = 1;
 }
 
 void InjectDLL(HANDLE hProcess, rdcwstr libName)
@@ -432,6 +495,236 @@ void InjectFunctionCall(HANDLE hProcess, uintptr_t renderdoc_remote, const char 
   VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
 }
 
+#if ENABLED(RDOC_X64)
+static void Emit(uint8_t *&code, std::initializer_list<uint8_t> bytes)
+{
+  memcpy(code, bytes.begin(), bytes.size());
+  code += bytes.size();
+}
+
+static void Emit32(uint8_t *&code, uint32_t v)
+{
+  memcpy(code, &v, sizeof(v));
+  code += sizeof(v);
+}
+
+// Writes the x64 stub at the start of the block, see InjectDLLViaThreadContext. It's the new start
+// routine of the hijacked thread and is called with the block as its parameter (rcx) once the
+// loader has initialised the process. In C it does:
+//
+//   rbx = block; hmod = LoadLibraryW(block->dllPath);
+//   proc = GetProcAddress(hmod, block->procName);
+//   if(proc) proc(block); else block->result = -1;
+//   block->status = 2; jump to block->origStart(block->origArg)
+//
+// rbx is the only register that needs preserving across the calls, and the stack frame is the one
+// a normal function would set up so the callees find the shadow space they expect. Everything
+// except rbx/flags is scratch by the time we jump to the original start routine.
+static void EmitThreadHijackStub(uint8_t *code)
+{
+  Emit(code, {0x53});                      // push rbx
+  Emit(code, {0x48, 0x89, 0xCB});          // mov rbx, rcx
+  Emit(code, {0x48, 0x83, 0xEC, 0x20});    // sub rsp, 0x20
+  Emit(code, {0x48, 0x8D, 0x8B});          // lea rcx, [rbx+dllPath]
+  Emit32(code, uint32_t(offsetof(ThreadHijackBlock, dllPath)));
+  Emit(code, {0x48, 0x8B, 0x83});    // mov rax, [rbx+loadLibraryW]
+  Emit32(code, uint32_t(offsetof(ThreadHijackBlock, loadLibraryW)));
+  Emit(code, {0xFF, 0xD0});          // call rax
+  Emit(code, {0x48, 0x89, 0xC1});    // mov rcx, rax
+  Emit(code, {0x48, 0x8D, 0x93});    // lea rdx, [rbx+procName]
+  Emit32(code, uint32_t(offsetof(ThreadHijackBlock, procName)));
+  Emit(code, {0x48, 0x8B, 0x83});    // mov rax, [rbx+getProcAddress]
+  Emit32(code, uint32_t(offsetof(ThreadHijackBlock, getProcAddress)));
+  Emit(code, {0xFF, 0xD0});          // call rax
+  Emit(code, {0x48, 0x85, 0xC0});    // test rax, rax
+  Emit(code, {0x74, 0x07});          // jz fail (past the 7 bytes below)
+  Emit(code, {0x48, 0x89, 0xD9});    // mov rcx, rbx
+  Emit(code, {0xFF, 0xD0});          // call rax
+  Emit(code, {0xEB, 0x0A});          // jmp done (past the 10 bytes below)
+  // fail:
+  Emit(code, {0xC7, 0x83});    // mov dword [rbx+result], -1
+  Emit32(code, uint32_t(offsetof(ThreadHijackBlock, result)));
+  Emit32(code, uint32_t(-1));
+  // done:
+  Emit(code, {0x48, 0x8B, 0x8B});    // mov rcx, [rbx+origArg]
+  Emit32(code, uint32_t(offsetof(ThreadHijackBlock, origArg)));
+  Emit(code, {0x48, 0x8B, 0x83});    // mov rax, [rbx+origStart]
+  Emit32(code, uint32_t(offsetof(ThreadHijackBlock, origStart)));
+  Emit(code, {0xC7, 0x83});    // mov dword [rbx+status], 2
+  Emit32(code, uint32_t(offsetof(ThreadHijackBlock, status)));
+  Emit32(code, 2);
+  Emit(code, {0x48, 0x83, 0xC4, 0x20});    // add rsp, 0x20
+  Emit(code, {0x5B});                      // pop rbx
+  Emit(code, {0xFF, 0xE0});                // jmp rax
+}
+#endif
+
+// Inject without creating a remote thread, by hijacking the suspended primary thread of a process
+// that hasn't run yet. Creating a thread in the target - as InjectDLL does with
+// CreateRemoteThread(LoadLibraryW) - is the most obvious sign of injection for anything looking
+// for it, so instead we redirect the thread's start routine with SetThreadContext.
+//
+// A process created suspended sits in ntdll!RtlUserThreadStart with the loader not initialised
+// yet, which is why we can't simply point RIP at LoadLibraryW. RtlUserThreadStart(start, arg)
+// calls start(arg) once the loader has initialised the process, so we replace the start routine
+// with the stub above which loads our DLL, calls INTERNAL_BootstrapInject to apply the settings,
+// then jumps to the real start routine. From there the process runs exactly as it would have.
+//
+// hThread must be the suspended primary thread, it's resumed here. Returns true if the hijack was
+// carried out (ident is then valid), or false if it couldn't be used or failed in which case the
+// thread is either still suspended or the caller should inject with a remote thread instead.
+static bool InjectDLLViaThreadContext(HANDLE hProcess, HANDLE hThread, rdcwstr libName,
+                                      const rdcarray<EnvironmentModification> &env,
+                                      const rdcstr &capturefile, const CaptureOptions &opts,
+                                      uint32_t *ident)
+{
+#if ENABLED(RDOC_X64)
+  // the stub is hand-encoded x64 and the initial thread context is x64 specific too, for 32-bit
+  // targets we just use a remote thread
+
+  static HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
+  static HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+
+  void *loadLibraryW = GetProcAddress(kernel32, "LoadLibraryW");
+  void *getProcAddress = GetProcAddress(kernel32, "GetProcAddress");
+
+  CONTEXT ctx;
+  RDCEraseEl(ctx);
+  ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+
+  // check this is a pristine thread that hasn't run yet. As with InjectDLL's use of kernel32,
+  // ntdll is at the same address in the target as it is here
+  bool pristine = loadLibraryW != NULL && getProcAddress != NULL && GetThreadContext(hThread, &ctx) &&
+                  ctx.Rip == (DWORD64)GetProcAddress(ntdll, "RtlUserThreadStart");
+
+  if(!pristine)
+  {
+    RDCWARN("Couldn't hijack the primary thread to inject, not a suspended process");
+    return false;
+  }
+
+  ThreadHijackBlock block;
+  RDCEraseMem(&block, sizeof(block));
+
+  block.origStart = ctx.Rcx;
+  block.origArg = ctx.Rdx;
+  block.loadLibraryW = (uint64_t)loadLibraryW;
+  block.getProcAddress = (uint64_t)getProcAddress;
+  wcscpy_s(block.dllPath, libName.c_str());
+  strcpy_s(block.procName, "INTERNAL_BootstrapInject");
+  block.opts = opts;
+
+  rdcstr debugLogfile = RDCGETLOGFILE();
+
+  // anything that doesn't fit in the fixed size block goes by remote thread instead
+  bool fits = capturefile.size() < sizeof(block.captureFile) &&
+              debugLogfile.size() < sizeof(block.debugLogFile);
+
+  for(const EnvironmentModification &e : env)
+  {
+    if(block.envCount >= ARRAY_COUNT(block.env) || e.name.size() >= sizeof(block.env[0].name) ||
+       e.value.size() >= sizeof(block.env[0].value))
+    {
+      fits = false;
+      break;
+    }
+
+    auto &dst = block.env[block.envCount++];
+
+    memcpy(dst.name, e.name.c_str(), e.name.size() + 1);
+    memcpy(dst.value, e.value.c_str(), e.value.size() + 1);
+    dst.sep = e.sep;
+    dst.mod = e.mod;
+  }
+
+  if(!fits)
+    return false;
+
+  if(!capturefile.empty())
+    memcpy(block.captureFile, capturefile.c_str(), capturefile.size() + 1);
+  memcpy(block.debugLogFile, debugLogfile.c_str(), debugLogfile.size() + 1);
+
+  EmitThreadHijackStub(block.stub);
+
+  void *remote = VirtualAllocEx(hProcess, NULL, sizeof(block), MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+  if(!remote)
+  {
+    RDCERR("Couldn't allocate remote memory for DLL '%ls': %u", libName.c_str(), GetLastError());
+    return false;
+  }
+
+  if(!WriteProcessMemory(hProcess, remote, &block, sizeof(block), NULL))
+  {
+    RDCERR("Couldn't write remote memory %p with hijack block for '%ls': %u", remote,
+           libName.c_str(), GetLastError());
+    VirtualFreeEx(hProcess, remote, 0, MEM_RELEASE);
+    return false;
+  }
+
+  // RtlUserThreadStart(start, arg): make the stub at the start of the block the start routine, and
+  // the block itself its argument
+  ctx.Rcx = (DWORD64)remote;
+  ctx.Rdx = (DWORD64)remote;
+
+  if(!SetThreadContext(hThread, &ctx))
+  {
+    RDCERR("Couldn't set the primary thread context to inject: %u", GetLastError());
+    VirtualFreeEx(hProcess, remote, 0, MEM_RELEASE);
+    return false;
+  }
+
+  ResumeThread(hThread);
+
+  // wait for the stub to signal it's done with the block. The process' own loader initialisation
+  // runs first so this can take a while for large programs
+  const uint32_t timeout = 60 * 1000;
+
+  int32_t status = 0;
+  uint32_t elapsed = 0;
+
+  while(WaitForSingleObject(hProcess, 20) == WAIT_TIMEOUT)
+  {
+    elapsed += 20;
+
+    ReadProcessMemory(hProcess, (BYTE *)remote + offsetof(ThreadHijackBlock, status), &status,
+                      sizeof(status), NULL);
+
+    if(status != 0 || elapsed >= timeout)
+      break;
+  }
+
+  if(status != 2)
+  {
+    if(elapsed >= timeout)
+    {
+      // the stub never finished, we can't free the block from under it. It's one page which goes
+      // away with the process
+      RDCWARN("Timed out waiting for the primary thread to pick up '%ls'", libName.c_str());
+    }
+
+    // either way, fall back to the remote thread path which will report the failure
+    return false;
+  }
+
+  ReadProcessMemory(hProcess, (BYTE *)remote + offsetof(ThreadHijackBlock, result), &block.result,
+                    sizeof(block.result), NULL);
+  ReadProcessMemory(hProcess, (BYTE *)remote + offsetof(ThreadHijackBlock, ident), &block.ident,
+                    sizeof(block.ident), NULL);
+
+  VirtualFreeEx(hProcess, remote, 0, MEM_RELEASE);
+
+  if(block.result != 1)
+    return false;
+
+  RDCLOG("Injected '%ls' by hijacking the primary thread", libName.c_str());
+
+  *ident = block.ident;
+  return true;
+#else
+  return false;
+#endif
+}
+
 static PROCESS_INFORMATION RunProcess(const rdcstr &app, const rdcstr &workingDir,
                                       const rdcstr &cmdLine,
                                       const rdcarray<EnvironmentModification> &env, bool internal,
@@ -571,17 +864,17 @@ static PROCESS_INFORMATION RunProcess(const rdcstr &app, const rdcstr &workingDi
   return pi;
 }
 
-rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
-                                                       const rdcarray<EnvironmentModification> &env,
-                                                       const rdcstr &capturefile,
-                                                       const CaptureOptions &opts, bool waitForExit)
+// shared implementation of InjectIntoProcess and InjectIntoSuspendedProcess, hProcess is closed
+// before returning. If hPrimaryThread is given it's the suspended primary thread of a process that
+// hasn't run yet, which allows injecting without creating a remote thread in it, see
+// InjectDLLViaThreadContext
+static rdcpair<RDResult, uint32_t> InjectIntoProcessInternal(
+    HANDLE hProcess, HANDLE hPrimaryThread, const rdcarray<EnvironmentModification> &env,
+    const rdcstr &capturefile, const CaptureOptions &opts, bool waitForExit)
 {
   rdcwstr wcapturefile = StringFormat::UTF82Wide(capturefile);
 
-  HANDLE hProcess =
-      OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
-                      PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE,
-                  FALSE, pid);
+  DWORD pid = GetProcessId(hProcess);
 
   if(opts.delayForDebugger > 0)
   {
@@ -735,7 +1028,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
 
       renderdocPath[idx] = 0;
 
-      wcscat_s(renderdocPath, L"\\Win32\\Development\\renderdoccmd.exe");
+      wcscat_s(renderdocPath, L"\\Win32\\Development\\rendertestcmd.exe");
     }
 
     if(!devLocation)
@@ -748,7 +1041,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
 
         renderdocPath[idx] = 0;
 
-        wcscat_s(renderdocPath, L"\\Win32\\Release\\renderdoccmd.exe");
+        wcscat_s(renderdocPath, L"\\Win32\\Release\\rendertestcmd.exe");
       }
     }
 
@@ -763,7 +1056,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
         *slash = 0;
 
       // append path
-      wcscat_s(renderdocPath, L"\\x86\\renderdoccmd.exe");
+      wcscat_s(renderdocPath, L"\\x86\\rendertestcmd.exe");
     }
 #else
     // if it looks like we're in the development environment, look for the alternate bitness in the
@@ -775,7 +1068,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
 
       renderdocPath[idx] = 0;
 
-      wcscat_s(renderdocPath, L"\\x64\\Development\\renderdoccmd.exe");
+      wcscat_s(renderdocPath, L"\\x64\\Development\\rendertestcmd.exe");
     }
 
     if(!devLocation)
@@ -788,7 +1081,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
 
         renderdocPath[idx] = 0;
 
-        wcscat_s(renderdocPath, L"\\x64\\Release\\renderdoccmd.exe");
+        wcscat_s(renderdocPath, L"\\x64\\Release\\rendertestcmd.exe");
       }
     }
 
@@ -808,7 +1101,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
         *slash = 0;
 
       // append path
-      wcscat_s(renderdocPath, L"\\renderdoccmd.exe");
+      wcscat_s(renderdocPath, L"\\rendertestcmd.exe");
     }
 #endif
 
@@ -970,13 +1263,26 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
     return {ResultCode::Succeeded, (uint32_t)exitCode};
   }
 
-  InjectDLL(hProcess, renderdocPath);
-
   const char *rdoc_dll = STRINGIZE(RDOC_BASE_NAME);
 
-  uintptr_t loc = FindRemoteDLL(pid, STRINGIZE(RDOC_BASE_NAME) ".dll");
-
   rdcpair<RDResult, uint32_t> result = {ResultCode::Succeeded, 0};
+
+  // preferred: hijack the suspended primary thread, so that no thread is ever created in the
+  // target. If that can't be used we fall through to the remote thread path
+  if(hPrimaryThread && InjectDLLViaThreadContext(hProcess, hPrimaryThread, renderdocPath, env,
+                                                 capturefile, opts, &result.second))
+  {
+    if(waitForExit)
+      WaitForSingleObject(hProcess, INFINITE);
+
+    CloseHandle(hProcess);
+
+    return result;
+  }
+
+  InjectDLL(hProcess, renderdocPath);
+
+  uintptr_t loc = FindRemoteDLL(pid, STRINGIZE(RDOC_BASE_NAME) ".dll");
 
   if(loc == 0)
   {
@@ -1046,6 +1352,33 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
   CloseHandle(hProcess);
 
   return result;
+}
+
+rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
+                                                       const rdcarray<EnvironmentModification> &env,
+                                                       const rdcstr &capturefile,
+                                                       const CaptureOptions &opts, bool waitForExit)
+{
+  HANDLE hProcess =
+      OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
+                      PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE,
+                  FALSE, pid);
+
+  return InjectIntoProcessInternal(hProcess, NULL, env, capturefile, opts, waitForExit);
+}
+
+rdcpair<RDResult, uint32_t> Process::InjectIntoSuspendedProcess(
+    void *process, void *primaryThread, const rdcarray<EnvironmentModification> &env,
+    const rdcstr &capturefile, const CaptureOptions &opts, bool waitForExit)
+{
+  HANDLE hProcess = NULL;
+
+  // the shared implementation closes the process handle, so hand it one of our own
+  DuplicateHandle(GetCurrentProcess(), (HANDLE)process, GetCurrentProcess(), &hProcess, 0, FALSE,
+                  DUPLICATE_SAME_ACCESS);
+
+  return InjectIntoProcessInternal(hProcess, (HANDLE)primaryThread, env, capturefile, opts,
+                                   waitForExit);
 }
 
 uint32_t Process::LaunchProcess(const rdcstr &app, const rdcstr &workingDir, const rdcstr &cmdLine,
@@ -1172,10 +1505,12 @@ rdcpair<RDResult, uint32_t> Process::LaunchAndInjectIntoProcess(
     return {result, 0};
   }
 
-  rdcpair<RDResult, uint32_t> ret = InjectIntoProcess(pi.dwProcessId, {}, capturefile, opts, false);
+  // RunProcess created it suspended, so pass the primary thread along to inject without a remote
+  // thread. It's resumed as part of that, or below if the remote thread path was taken
+  rdcpair<RDResult, uint32_t> ret =
+      InjectIntoSuspendedProcess(pi.hProcess, pi.hThread, {}, capturefile, opts, false);
 
   CloseHandle(pi.hProcess);
-  ResumeThread(pi.hThread);
   ResumeThread(pi.hThread);
 
   if(ret.second == 0 || ret.first != ResultCode::Succeeded)
@@ -1506,8 +1841,8 @@ RDResult Process::StartGlobalHook(const rdcstr &pathmatch, const rdcstr &capture
 
   renderdocPath = get_dirname(renderdocPath);
 
-  // the native renderdoccmd.exe is always next to the dll. Wow32 will be somewhere else
-  rdcstr cmdpathNative = renderdocPath + "\\renderdoccmd.exe";
+  // the native rendertestcmd.exe is always next to the dll. Wow32 will be somewhere else
+  rdcstr cmdpathNative = renderdocPath + "\\rendertestcmd.exe";
   rdcstr cmdpathWow32;
 
   rdcstr shimpathNative = renderdocPath;
@@ -1515,8 +1850,8 @@ RDResult Process::StartGlobalHook(const rdcstr &pathmatch, const rdcstr &capture
 
 #if ENABLED(RDOC_X64)
 
-  // native shim is just renderdocshim64.dll
-  shimpathNative = renderdocPath + "\\renderdocshim64.dll";
+  // native shim is just rendertestshim64.dll
+  shimpathNative = renderdocPath + "\\rendertestshim64.dll";
 
   // if it looks like we're in the development environment, look for the alternate bitness in the
   // corresponding folder
@@ -1525,8 +1860,8 @@ RDResult Process::StartGlobalHook(const rdcstr &pathmatch, const rdcstr &capture
   {
     renderdocPath.erase(devLocation, ~0U);
 
-    shimpathWow32 = renderdocPath + "\\Win32\\Development\\renderdocshim32.dll";
-    cmdpathWow32 = renderdocPath + "\\Win32\\Development\\renderdoccmd.exe";
+    shimpathWow32 = renderdocPath + "\\Win32\\Development\\rendertestshim32.dll";
+    cmdpathWow32 = renderdocPath + "\\Win32\\Development\\rendertestcmd.exe";
   }
   else
   {
@@ -1536,22 +1871,22 @@ RDResult Process::StartGlobalHook(const rdcstr &pathmatch, const rdcstr &capture
     {
       renderdocPath.erase(devLocation, ~0U);
 
-      shimpathWow32 = renderdocPath + "\\Win32\\Release\\renderdocshim32.dll";
-      cmdpathWow32 = renderdocPath + "\\Win32\\Release\\renderdoccmd.exe";
+      shimpathWow32 = renderdocPath + "\\Win32\\Release\\rendertestshim32.dll";
+      cmdpathWow32 = renderdocPath + "\\Win32\\Release\\rendertestcmd.exe";
     }
   }
 
   // if we're not in the dev environment, assume it's under a x86\ subfolder
   if(devLocation < 0)
   {
-    shimpathWow32 = renderdocPath + "\\x86\\renderdocshim32.dll";
-    cmdpathWow32 = renderdocPath + "\\x86\\renderdoccmd.exe";
+    shimpathWow32 = renderdocPath + "\\x86\\rendertestshim32.dll";
+    cmdpathWow32 = renderdocPath + "\\x86\\rendertestcmd.exe";
   }
 
 #else
 
   // nothing fancy to do here for 32-bit, just point the shim next to our dll.
-  shimpathNative = renderdocPath + "\\renderdocshim32.dll";
+  shimpathNative = renderdocPath + "\\rendertestshim32.dll";
 
 #endif
 

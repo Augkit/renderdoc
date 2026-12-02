@@ -118,3 +118,15 @@ inline uint64_t CountOnes(uint64_t value)
 }
 #endif
 };
+
+namespace Process
+{
+// Inject into a process that was created suspended and hasn't run yet. Same effect as
+// InjectIntoProcess on its pid, but having the primary thread handle allows injecting without
+// creating any remote thread in the target. Neither handle is closed, and the thread is resumed
+// as part of the injection
+rdcpair<RDResult, uint32_t> InjectIntoSuspendedProcess(void *hProcess, void *hPrimaryThread,
+                                                       const rdcarray<EnvironmentModification> &env,
+                                                       const rdcstr &capturefile,
+                                                       const CaptureOptions &opts, bool waitForExit);
+};

@@ -331,9 +331,9 @@ MainWindow::MainWindow(ICaptureContext &ctx) : QMainWindow(NULL), ui(new Ui::Mai
   m_RemoteProbe = new LambdaThread([this]() {
     // fetch all device protocols to start them processing
     rdcarray<rdcstr> protocols;
-    RENDERDOC_GetSupportedDeviceProtocols(&protocols);
+    RENDERTEST_GetSupportedDeviceProtocols(&protocols);
     for(const rdcstr &p : protocols)
-      RENDERDOC_GetDeviceProtocolController(p);
+      RENDERTEST_GetDeviceProtocolController(p);
 
     while(m_RemoteProbeSemaphore.available())
     {
@@ -364,7 +364,7 @@ MainWindow::MainWindow(ICaptureContext &ctx) : QMainWindow(NULL), ui(new Ui::Mai
 #endif
 
   // only allow sending error reports if we have a valid git commit hash
-  rdcstr hash = RENDERDOC_GetCommitHash();
+  rdcstr hash = RENDERTEST_GetCommitHash();
   if(hash.length() != 40 || hash.find_first_not_of("0123456789abcdef") >= 0)
   {
     qInfo() << "Disabling error reports due to invalid commit hash";
@@ -505,7 +505,7 @@ MainWindow::MainWindow(ICaptureContext &ctx) : QMainWindow(NULL), ui(new Ui::Mai
 #define SELF_HOST_NAME "librdocself.so"
 #endif
 
-  if(RENDERDOC_CanSelfHostedCapture(SELF_HOST_NAME))
+  if(RENDERTEST_CanSelfHostedCapture(SELF_HOST_NAME))
   {
     QAction *begin = new QAction(tr("Start Self-hosted Capture"), this);
     QAction *end = new QAction(tr("End Self-hosted Capture"), this);
@@ -515,14 +515,14 @@ MainWindow::MainWindow(ICaptureContext &ctx) : QMainWindow(NULL), ui(new Ui::Mai
       begin->setEnabled(false);
       end->setEnabled(true);
 
-      RENDERDOC_StartSelfHostCapture(SELF_HOST_NAME);
+      RENDERTEST_StartSelfHostCapture(SELF_HOST_NAME);
     });
 
     QObject::connect(end, &QAction::triggered, [begin, end]() {
       begin->setEnabled(true);
       end->setEnabled(false);
 
-      RENDERDOC_EndSelfHostCapture(SELF_HOST_NAME);
+      RENDERTEST_EndSelfHostCapture(SELF_HOST_NAME);
     });
 
     ui->menu_Tools->addSeparator();
@@ -538,7 +538,7 @@ MainWindow::MainWindow(ICaptureContext &ctx) : QMainWindow(NULL), ui(new Ui::Mai
   ui->menu_Export_As->setEnabled(false);
 
   {
-    ICaptureFile *tmp = RENDERDOC_OpenCaptureFile();
+    ICaptureFile *tmp = RENDERTEST_OpenCaptureFile();
     rdcarray<CaptureFileFormat> formats = tmp->GetCaptureFileFormats();
 
     for(const CaptureFileFormat &fmt : formats)
@@ -841,7 +841,7 @@ void MainWindow::OnInjectTrigger(uint32_t PID, const rdcarray<EnvironmentModific
   LambdaThread *th = new LambdaThread([this, PID, env, name, opts, callback, &ret]() {
     QString capturefile = m_Ctx.TempCaptureFilename(name);
 
-    ret = RENDERDOC_InjectIntoProcess(PID, env, capturefile, opts, false);
+    ret = RENDERTEST_InjectIntoProcess(PID, env, capturefile, opts, false);
   });
   th->start();
   // wait a few ms before popping up a progress bar
@@ -882,7 +882,7 @@ void MainWindow::LoadCapture(const QString &filename, const ReplayOptions &opts,
 
     if(local)
     {
-      ICaptureFile *file = RENDERDOC_OpenCaptureFile();
+      ICaptureFile *file = RENDERTEST_OpenCaptureFile();
 
       ResultDetails result = file->OpenFile(filename, "rdc", NULL);
 
@@ -1244,20 +1244,20 @@ void MainWindow::SetTitle(const QString &filename)
   if(m_Ctx.Replay().CurrentRemote().IsValid())
     prefix += tr("Remote: %1 - ").arg(m_Ctx.Replay().CurrentRemote().Name());
 
-  QString text = prefix + lit("RenderDoc ");
+  QString text = prefix + lit("RenderTest ");
 
   if(RENDERDOC_STABLE_BUILD)
     text += lit(FULL_VERSION_STRING);
   else
     text += tr("Unstable %1 Build (%2 - %3)")
-                .arg(RENDERDOC_IsReleaseBuild() ? lit("Release") : lit("Development"))
+                .arg(RENDERTEST_IsReleaseBuild() ? lit("Release") : lit("Development"))
                 .arg(lit(FULL_VERSION_STRING))
-                .arg(QString::fromLatin1(RENDERDOC_GetCommitHash()));
+                .arg(QString::fromLatin1(RENDERTEST_GetCommitHash()));
 
   if(IsRunningAsAdmin())
     text += tr(" (Administrator)");
 
-  if(QString::fromLatin1(RENDERDOC_GetVersionString()) != lit(MAJOR_MINOR_VERSION_STRING))
+  if(QString::fromLatin1(RENDERTEST_GetVersionString()) != lit(MAJOR_MINOR_VERSION_STRING))
     text += tr(" - !! VERSION MISMATCH DETECTED !!");
 
   setWindowTitle(text);
@@ -1274,7 +1274,7 @@ bool MainWindow::HandleMismatchedVersions()
   {
     qCritical() << "Version mismatch between UI (" << lit(MAJOR_MINOR_VERSION_STRING) << ")"
                 << "and core"
-                << "(" << QString::fromUtf8(RENDERDOC_GetVersionString()) << ")";
+                << "(" << QString::fromUtf8(RENDERTEST_GetVersionString()) << ")";
 
 #if !RENDERDOC_OFFICIAL_BUILD
     RDDialog::critical(
@@ -1306,7 +1306,7 @@ bool MainWindow::HandleMismatchedVersions()
 
 bool MainWindow::IsVersionMismatched()
 {
-  return QString::fromLatin1(RENDERDOC_GetVersionString()) != lit(MAJOR_MINOR_VERSION_STRING);
+  return QString::fromLatin1(RENDERTEST_GetVersionString()) != lit(MAJOR_MINOR_VERSION_STRING);
 }
 
 void MainWindow::ClearRecentCaptureFiles()
@@ -3069,12 +3069,12 @@ void MainWindow::sendErrorReport(bool forceCaptureInclusion)
     return;
 
   rdcstr report;
-  RENDERDOC_CreateBugReport(RENDERDOC_GetLogFile(), "", report);
+  RENDERTEST_CreateBugReport(RENDERTEST_GetLogFile(), "", report);
 
   QVariantMap json;
 
   json[lit("version")] = lit(FULL_VERSION_STRING);
-  json[lit("gitcommit")] = QString::fromLatin1(RENDERDOC_GetCommitHash());
+  json[lit("gitcommit")] = QString::fromLatin1(RENDERTEST_GetCommitHash());
   json[lit("replaycrash")] = 1;
   json[lit("manual")] = 1;
   json[lit("forcecapture")] = forceCaptureInclusion ? 1 : 0;
@@ -3172,7 +3172,7 @@ void MainWindow::updateToolsMenuOptions()
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
-  if(RENDERDOC_IsGlobalHookActive())
+  if(RENDERTEST_IsGlobalHookActive())
   {
     RDDialog::critical(this, tr("Global hook active"),
                        tr("Cannot close RenderDoc while global hook is active."));
@@ -3434,6 +3434,6 @@ bool MainWindow::isUnshareableDeviceInUse()
   if(m_Ctx.Replay().CurrentRemote().Protocol()->SupportsMultiplePrograms(host))
     return false;
 
-  uint32_t ident = RENDERDOC_EnumerateRemoteTargets(host, 0);
+  uint32_t ident = RENDERTEST_EnumerateRemoteTargets(host, 0);
   return ident != 0;
 }

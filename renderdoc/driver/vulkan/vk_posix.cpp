@@ -274,7 +274,7 @@ static rdcstr GenerateJSON(const rdcstr &sopath)
   idx = json.find(enableVarString);
   while(idx >= 0)
   {
-    json = json.substr(0, idx) + "ENABLE_VULKAN_" + strupper(VulkanLayerJSONBasename) + "_CAPTURE" +
+    json = json.substr(0, idx) + RENDERDOC_VULKAN_LAYER_VAR +
            json.substr(idx + sizeof(enableVarString) - 1);
 
     idx = json.find(enableVarString);
@@ -285,7 +285,7 @@ static rdcstr GenerateJSON(const rdcstr &sopath)
   idx = json.find(layerNameString);
   while(idx >= 0)
   {
-    json = json.substr(0, idx) + "VK_LAYER_" + strupper(VulkanLayerJSONBasename) + "_Capture" +
+    json = json.substr(0, idx) + RENDERDOC_VULKAN_LAYER_NAME +
            json.substr(idx + sizeof(layerNameString) - 1);
 
     idx = json.find(layerNameString);

@@ -10,15 +10,15 @@ This page describes the RenderDoc API exposed to applications being captured, bo
 Accessing API
 -------------
 
-To begin using the API you need to fetch the :cpp:func:`RENDERDOC_GetAPI` function which is the only directly-exported function. You should never link against RenderDoc's library as it's intended to be injected at runtime by the RenderDoc UI, instead you will load the library at runtime. The header does not declare :cpp:func:`RENDERDOC_GetAPI`, it declares a function pointer typedef ``pRENDERDOC_GetAPI`` that you can use.
+To begin using the API you need to fetch the :cpp:func:`RENDERTEST_GetAPI` function which is the only directly-exported function. You should never link against RenderDoc's library as it's intended to be injected at runtime by the RenderDoc UI, instead you will load the library at runtime. The header does not declare :cpp:func:`RENDERTEST_GetAPI`, it declares a function pointer typedef ``pRENDERTEST_GetAPI`` that you can use.
 
 The recommended way to access the RenderDoc API is to passively check if the module is loaded, and use the API if it is. This lets you continue to use RenderDoc entirely as normal, launching your program through the UI, but you can access additional functionality to e.g. trigger captures at custom times. When your program is launched on its own it will see that the RenderDoc module is not present and safely fall back to not using RenderDoc's API.
 
 To do this you'll use your platforms dynamic library functions to see if the library is open already - e.g. ``GetModuleHandle`` on Windows, or ``dlopen`` with the ``RTLD_NOW | RTLD_NOLOAD`` flags if available on \*nix systems. On most platforms you can just search for the module name - ``renderdoc.dll`` on Windows, or ``librenderdoc.so`` on Linux, or ``libVkLayer_GLES_RenderDoc.so`` on Android. That way you don't need to know the path to where RenderDoc is running from. This will vary by platform however so consult your platform's OS documentation.
 
-One you have a library handle you can use ``GetProcAddress`` or ``dlsym`` to fetch the ``RENDERDOC_GetAPI`` function using the typedef above.
+One you have a library handle you can use ``GetProcAddress`` or ``dlsym`` to fetch the ``RENDERTEST_GetAPI`` function using the typedef above.
 
-.. cpp:function:: int RENDERDOC_GetAPI(RENDERDOC_Version version, void **outAPIPointers)
+.. cpp:function:: int RENDERTEST_GetAPI(RENDERDOC_Version version, void **outAPIPointers)
 
     This function is the only entry point actually exported from the RenderDoc module. You call this function with the desired API version, and pass it the address of a pointer to the appropriate struct type. If successful, RenderDoc will set the pointer to point to a struct containing the function pointers for the API functions (detailed below) and return 1.
 
@@ -40,11 +40,11 @@ Example code:
     RENDERDOC_API_1_1_2 *rdoc_api = NULL;
 
     // At init, on windows
-    if(HMODULE mod = GetModuleHandleA("renderdoc.dll"))
+    if(HMODULE mod = GetModuleHandleA("rendertest.dll"))
     {
-        pRENDERDOC_GetAPI RENDERDOC_GetAPI =
-            (pRENDERDOC_GetAPI)GetProcAddress(mod, "RENDERDOC_GetAPI");
-        int ret = RENDERDOC_GetAPI(eRENDERDOC_API_Version_1_1_2, (void **)&rdoc_api);
+        pRENDERTEST_GetAPI RENDERTEST_GetAPI =
+            (pRENDERTEST_GetAPI)GetProcAddress(mod, "RENDERTEST_GetAPI");
+        int ret = RENDERTEST_GetAPI(eRENDERDOC_API_Version_1_1_2, (void **)&rdoc_api);
         assert(ret == 1);
     }
 
@@ -52,8 +52,8 @@ Example code:
     // For android replace librenderdoc.so with libVkLayer_GLES_RenderDoc.so
     if(void *mod = dlopen("librenderdoc.so", RTLD_NOW | RTLD_NOLOAD))
     {
-        pRENDERDOC_GetAPI RENDERDOC_GetAPI = (pRENDERDOC_GetAPI)dlsym(mod, "RENDERDOC_GetAPI");
-        int ret = RENDERDOC_GetAPI(eRENDERDOC_API_Version_1_1_2, (void **)&rdoc_api);
+        pRENDERTEST_GetAPI RENDERTEST_GetAPI = (pRENDERTEST_GetAPI)dlsym(mod, "RENDERTEST_GetAPI");
+        int ret = RENDERTEST_GetAPI(eRENDERDOC_API_Version_1_1_2, (void **)&rdoc_api);
         assert(ret == 1);
     }
 

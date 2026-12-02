@@ -245,8 +245,8 @@ DECLARE_REFLECTION_STRUCT(SectionProperties);
 struct ResourceFormat;
 
 #if !defined(SWIG)
-extern "C" RENDERDOC_API void RENDERDOC_CC RENDERDOC_ResourceFormatName(const ResourceFormat &fmt,
-                                                                        rdcstr &name);
+extern "C" RENDERDOC_API void RENDERDOC_CC RENDERTEST_ResourceFormatName(const ResourceFormat &fmt,
+                                                                         rdcstr &name);
 #endif
 
 DOCUMENT(R"(
@@ -298,7 +298,7 @@ struct ResourceFormat
   rdcstr Name() const
   {
     rdcstr ret;
-    RENDERDOC_ResourceFormatName(*this, ret);
+    RENDERTEST_ResourceFormatName(*this, ret);
     return ret;
   }
 

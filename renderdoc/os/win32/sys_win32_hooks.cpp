@@ -298,10 +298,11 @@ private:
     {
       RDCDEBUG("Intercepting %s", entryPoint);
 
-      // inherit logfile and capture options
-      rdcpair<RDResult, uint32_t> res = Process::InjectIntoProcess(
-          lpProcessInformation->dwProcessId, {}, RenderDoc::Inst().GetCaptureFileTemplate(),
-          RenderDoc::Inst().GetCaptureOptions(), false);
+      // inherit logfile and capture options. The process was created suspended so pass the
+      // primary thread along to inject without a remote thread
+      rdcpair<RDResult, uint32_t> res = Process::InjectIntoSuspendedProcess(
+          lpProcessInformation->hProcess, lpProcessInformation->hThread, {},
+          RenderDoc::Inst().GetCaptureFileTemplate(), RenderDoc::Inst().GetCaptureOptions(), false);
 
       if(res.first == ResultCode::Succeeded)
         RenderDoc::Inst().AddChildProcess((uint32_t)lpProcessInformation->dwProcessId, res.second);
@@ -337,7 +338,7 @@ private:
     {
       rdcstr app = strlower(StringFormat::Wide2UTF8(lpApplicationName));
 
-      if(app.contains("renderdoccmd.exe") || app.contains("qrenderdoc.exe"))
+      if(app.contains("rendertestcmd.exe") || app.contains("qrendertest.exe"))
       {
         inject = false;
       }
@@ -346,7 +347,7 @@ private:
     {
       rdcstr cmd = strlower(StringFormat::Wide2UTF8(lpCommandLine));
 
-      if(cmd.contains("renderdoccmd.exe") || cmd.contains("qrenderdoc.exe"))
+      if(cmd.contains("rendertestcmd.exe") || cmd.contains("qrendertest.exe"))
       {
         inject = false;
       }

@@ -17,8 +17,8 @@
                 execve;
                 execvpe;
                 _exit;
-                RENDERDOC_*;
-                VK_LAYER_RENDERDOC_*;
+                RENDERTEST_*;
+                VK_LAYER_RENDERTEST_*;
         local:
                 *;
 };
